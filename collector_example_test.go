@@ -22,7 +22,9 @@ func ExamplePoolCollector() {
 		panic(err)
 	}
 
-	collector := pgxprom.NewPoolCollector()
+	collector := pgxprom.NewPoolCollector(
+		pgxprom.WithPoolConstLabels(prometheus.Labels{"service": "billing"}),
+	)
 	// register the pool
 	collector.Add(pool)
 	// register the collector
@@ -37,7 +39,11 @@ func ExampleQueryCollector() {
 		panic(err)
 	}
 
-	collector := pgxprom.NewQueryCollector()
+	collector := pgxprom.NewQueryCollector(
+		pgxprom.WithSQLState(true),
+		pgxprom.WithIgnoreErrors(pgx.ErrNoRows),
+		pgxprom.IgnoreSQLContains("SELECT 1"),
+	)
 	// register the collector
 	prometheus.MustRegister(collector)
 	// attach as the pgx tracer
