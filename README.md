@@ -4,14 +4,15 @@
 [![Release](https://img.shields.io/github/v/release/pgx-contrib/pgxprom?include_prereleases)](https://github.com/pgx-contrib/pgxprom/releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/pgx-contrib/pgxprom.svg)](https://pkg.go.dev/github.com/pgx-contrib/pgxprom)
 [![License](https://img.shields.io/github/license/pgx-contrib/pgxprom)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.25-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![pgx](https://img.shields.io/badge/pgx-v5-blue)](https://github.com/jackc/pgx)
 [![Prometheus](https://img.shields.io/badge/Prometheus-enabled-e6522c?logo=prometheus&logoColor=white)](https://prometheus.io)
 
 Prometheus instrumentation for [pgx v5](https://github.com/jackc/pgx). Provides
-two collectors: `PoolCollector` exposes connection pool metrics, and
-`QueryCollector` records per-query request counts, error counts, and latency
-histograms as Prometheus metrics.
+two collectors configured via functional options (`With*`, `Accept*`, `Ignore*`):
+`PoolCollector` exposes connection pool metrics, and `QueryCollector` records
+per-query request counts, error counts, and latency histograms as Prometheus
+metrics.
 
 ## Installation
 
@@ -37,7 +38,9 @@ if err != nil {
     panic(err)
 }
 
-collector := pgxprom.NewPoolCollector()
+collector := pgxprom.NewPoolCollector(
+    pgxprom.WithPoolConstLabels(prometheus.Labels{"service": "billing"}),
+)
 // register the pool with the collector
 collector.Add(pool)
 // register the collector with Prometheus
@@ -52,6 +55,14 @@ To stop tracking a pool (e.g. on graceful shutdown):
 collector.Remove(pool)
 ```
 
+Available `PoolOption`s:
+
+| Option | Default | Controls |
+|---|---|---|
+| `WithPoolNamespace(string)` | `"pgx"` | Metric namespace |
+| `WithPoolSubsystem(string)` | `"pool"` | Metric subsystem |
+| `WithPoolConstLabels(prometheus.Labels)` | `nil` | Constant labels attached to all pool metrics |
+
 ### QueryCollector
 
 `QueryCollector` implements both `pgx.QueryTracer` (and `pgx.BatchTracer`) and
@@ -64,7 +75,11 @@ if err != nil {
     panic(err)
 }
 
-collector := pgxprom.NewQueryCollector()
+collector := pgxprom.NewQueryCollector(
+    pgxprom.WithSQLState(true),
+    pgxprom.WithIgnoreErrors(pgx.ErrNoRows),
+    pgxprom.IgnoreSQLContains("SELECT 1"),
+)
 // register with Prometheus
 if err := prometheus.Register(collector); err != nil {
     panic(err)
@@ -84,6 +99,35 @@ if err != nil {
 }
 defer rows.Close()
 ```
+
+Available `QueryOption`s:
+
+| Option | Default | Controls |
+|---|---|---|
+| `WithNamespace(string)` | `"pgx"` | Metric namespace |
+| `WithSubsystem(string)` | `"conn"` | Metric subsystem |
+| `WithBuckets([]float64)` | `{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 10}` | Histogram buckets for `request_duration_seconds` |
+| `WithConstLabels(prometheus.Labels)` | `nil` | Constant labels attached to all query metrics |
+| `WithNameRegexp(*regexp.Regexp)` | `^--\s+name:\s+(\w+)` | Custom SQL comment name extractor |
+| `WithQueryName(bool)` | `true` | `db_operation` label extracted from SQL comments (fallback `"unknown"`) |
+| `WithDatabase(bool)` | `true` | `database` label from connection config |
+| `WithSQLState(bool)` | `false` | `sqlstate` label on `request_errors_total` from `*pgconn.PgError` (fallback `"unknown"`) |
+| `WithIgnoreErrors(...error)` | `nil` | Errors (matched via `errors.Is`) excluded from `request_errors_total` |
+
+### Filtering events
+
+Filter options compose directly in `pgxprom.NewQueryCollector` and skip matching
+queries or batch queries from counters and histograms:
+
+```go
+collector := pgxprom.NewQueryCollector(
+    pgxprom.IgnoreEvent("BatchQuery"),
+    pgxprom.IgnoreSQLContains("SELECT 1", "pg_stat"),
+)
+```
+
+Built-in filter options: `WithFilter`, `Accept`, `Ignore`, `AcceptEvent`,
+`IgnoreEvent`, `IgnoreSQLContains`.
 
 ### Named queries
 
@@ -120,12 +164,14 @@ connection config).
 
 ### QueryCollector — `pgx_conn_*`
 
-All query metrics carry two labels:
+By default, all query metrics carry two labels (plus `sqlstate` on
+`request_errors_total` when `WithSQLState(true)` is enabled):
 
 | Label | Description |
 |-------|-------------|
-| `database` | Database name from the connection config |
-| `db_operation` | Name extracted from `-- name: <Identifier>` comment, or `unknown` |
+| `database` | Database name from the connection config (`WithDatabase`) |
+| `db_operation` | Name extracted from `-- name: <Identifier>` comment, or `unknown` (`WithQueryName`) |
+| `sqlstate` | PostgreSQL SQLSTATE code from `*pgconn.PgError`, or `unknown` (`WithSQLState`, errors only) |
 
 | Metric | Type | Description |
 |--------|------|-------------|
