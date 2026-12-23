@@ -1,16 +1,18 @@
 package pgxprom
 
 import (
+	"database/sql"
 	"maps"
 	"regexp"
 	"slices"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 // defaultNameRegexp is the default regular expression used to extract the
 // operation name from a SQL query comment.
-var defaultNameRegexp = regexp.MustCompile(`^--\s+name:\s+(\w+)`)
+var defaultNameRegexp = regexp.MustCompile(`^\s*--\s+name:\s+(\w+)`)
 
 var defaultBuckets = []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 10}
 
@@ -85,6 +87,7 @@ func newQueryConfig(opts ...QueryOption) *queryConfig {
 		nameRegexp:    defaultNameRegexp,
 		withQueryName: true,
 		withDatabase:  true,
+		ignoreErrors:  []error{sql.ErrNoRows, pgx.ErrNoRows},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -167,8 +170,10 @@ func WithSQLState(enabled bool) QueryOption {
 	}
 }
 
-// WithIgnoreErrors configures errors that should not increment
-// request_errors_total (matched via [errors.Is]). Nil errors are ignored.
+// WithIgnoreErrors replaces the list of errors that should not increment
+// request_errors_total (matched via [errors.Is]). By default, [sql.ErrNoRows]
+// and [pgx.ErrNoRows] are ignored. Nil errors are skipped. Calling
+// WithIgnoreErrors with no arguments disables error ignoring.
 func WithIgnoreErrors(errs ...error) QueryOption {
 	var filtered []error
 	for _, err := range errs {
@@ -177,6 +182,6 @@ func WithIgnoreErrors(errs ...error) QueryOption {
 		}
 	}
 	return func(c *queryConfig) {
-		c.ignoreErrors = append(c.ignoreErrors, filtered...)
+		c.ignoreErrors = slices.Clone(filtered)
 	}
 }

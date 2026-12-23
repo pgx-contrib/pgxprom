@@ -108,11 +108,11 @@ Available `QueryOption`s:
 | `WithSubsystem(string)` | `"conn"` | Metric subsystem |
 | `WithBuckets([]float64)` | `{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 10}` | Histogram buckets for `request_duration_seconds` |
 | `WithConstLabels(prometheus.Labels)` | `nil` | Constant labels attached to all query metrics |
-| `WithNameRegexp(*regexp.Regexp)` | `^--\s+name:\s+(\w+)` | Custom SQL comment name extractor |
+| `WithNameRegexp(*regexp.Regexp)` | `^\s*--\s+name:\s+(\w+)` | Custom SQL comment name extractor |
 | `WithQueryName(bool)` | `true` | `db_operation` label extracted from SQL comments (fallback `"unknown"`) |
 | `WithDatabase(bool)` | `true` | `database` label from connection config |
 | `WithSQLState(bool)` | `false` | `sqlstate` label on `request_errors_total` from `*pgconn.PgError` (fallback `"unknown"`) |
-| `WithIgnoreErrors(...error)` | `nil` | Errors (matched via `errors.Is`) excluded from `request_errors_total` |
+| `WithIgnoreErrors(...error)` | `sql.ErrNoRows, pgx.ErrNoRows` | Replaces the list of errors (matched via `errors.Is`) excluded from `request_errors_total`; pass no args to disable |
 
 ### Filtering events
 
@@ -151,7 +151,7 @@ connection config).
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `pgx_pool_acquire_connections` | Gauge | Connections currently being acquired |
+| `pgx_pool_acquired_connections` | Gauge | Number of connections currently acquired from the pool |
 | `pgx_pool_canceled_acquires_total` | Counter | Acquire attempts that were canceled |
 | `pgx_pool_constructing_connections` | Gauge | Connections currently being constructed |
 | `pgx_pool_empty_acquires_total` | Counter | Acquire attempts that waited on an empty pool |

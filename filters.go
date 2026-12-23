@@ -7,6 +7,9 @@ import (
 )
 
 // Event represents a pgx trace event passed to [Filter] functions.
+//
+// Valid Message values are "Query" (emitted by TraceQueryStart) and
+// "BatchQuery" (emitted by TraceBatchQuery and TraceBatchEnd).
 type Event struct {
 	Message string
 	SQL     string
@@ -58,9 +61,14 @@ func IgnoreEvent(messages ...string) QueryOption {
 }
 
 // IgnoreSQLContains skips events whose SQL contains any of substrs.
-// Events with empty SQL are not skipped.
+// Empty substrings are ignored. Events with empty SQL are not skipped.
 func IgnoreSQLContains(substrs ...string) QueryOption {
-	patterns := slices.Clone(substrs)
+	patterns := make([]string, 0, len(substrs))
+	for _, s := range substrs {
+		if s != "" {
+			patterns = append(patterns, s)
+		}
+	}
 	return WithFilter(func(_ context.Context, event Event) bool {
 		if event.SQL == "" {
 			return true
