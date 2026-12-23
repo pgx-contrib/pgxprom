@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -103,6 +105,65 @@ var _ = Describe("PoolCollector", func() {
 			count, err = testutil.GatherAndCount(reg)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(count).To(Equal(0))
+		})
+
+		It("ignores nil pools and deduplicates identical pool pointers", func() {
+			cfg, err := pgxpool.ParseConfig("postgres://user@localhost:5432/dedupdb")
+			Expect(err).NotTo(HaveOccurred())
+			pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+			Expect(err).NotTo(HaveOccurred())
+			defer pool.Close()
+
+			collector := NewPoolCollector()
+			collector.Add(nil)
+			collector.Add(pool)
+			collector.Add(pool)
+			collector.Remove(nil)
+
+			reg := prometheus.NewRegistry()
+			Expect(reg.Register(collector)).To(Succeed())
+
+			count, err := testutil.GatherAndCount(reg)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(count).To(Equal(10))
+
+			// Verify acquired_connections metric name and help text.
+			families, err := reg.Gather()
+			Expect(err).NotTo(HaveOccurred())
+			var foundAcquired bool
+			for _, mf := range families {
+				if mf.GetName() == "pgx_pool_acquired_connections" {
+					foundAcquired = true
+					Expect(mf.GetHelp()).To(Equal("Number of connections currently acquired from the pool."))
+				}
+			}
+			Expect(foundAcquired).To(BeTrue())
+		})
+
+		It("supports concurrent Add, Remove, and Collect safely", func() {
+			cfg, err := pgxpool.ParseConfig("postgres://user@localhost:5432/racedb")
+			Expect(err).NotTo(HaveOccurred())
+			pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+			Expect(err).NotTo(HaveOccurred())
+			defer pool.Close()
+
+			collector := NewPoolCollector()
+			reg := prometheus.NewRegistry()
+			Expect(reg.Register(collector)).To(Succeed())
+
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range 50 {
+						collector.Add(pool)
+						_, _ = reg.Gather()
+						collector.Remove(pool)
+					}
+				}()
+			}
+			wg.Wait()
 		})
 	})
 
@@ -300,34 +361,56 @@ var _ = Describe("QueryCollector", func() {
 			}))).To(Equal(2.0))
 		})
 
-		It("supports WithIgnoreErrors for queries and batches", func() {
+		It("ignores sql.ErrNoRows and pgx.ErrNoRows by default", func() {
+			collector := NewQueryCollector()
+
+			for _, err := range []error{
+				pgx.ErrNoRows,
+				fmt.Errorf("wrapped: %w", pgx.ErrNoRows),
+				sql.ErrNoRows,
+			} {
+				ctx := collector.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{
+					SQL: "-- name: FindUser\nSELECT 1",
+				})
+				collector.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{Err: err})
+			}
+
+			labels := prometheus.Labels{"database": "", "db_operation": "FindUser"}
+			Expect(testutil.ToFloat64(collector.requestTotal.With(labels))).To(Equal(3.0))
+			Expect(testutil.CollectAndCount(collector.errorsTotal)).To(Equal(0))
+		})
+
+		It("replaces ignored errors with WithIgnoreErrors and disables ignoring when empty", func() {
+			customErr := errors.New("custom ignorable")
+
+			// Replacing with customErr means pgx.ErrNoRows is no longer ignored.
 			collector := NewQueryCollector(
-				WithIgnoreErrors(pgx.ErrNoRows, nil),
-				WithIgnoreErrors(sql.ErrNoRows),
+				WithIgnoreErrors(pgx.ErrNoRows),
+				WithIgnoreErrors(customErr, nil),
 			)
 
-			// Ignored error on query: counts request & duration, skips error.
+			// Ignored custom error on query: skips error counter.
 			ctx := collector.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{
 				SQL: "-- name: GetUser\nSELECT 1",
 			})
 			collector.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{
-				Err: fmt.Errorf("wrapped: %w", pgx.ErrNoRows),
+				Err: fmt.Errorf("wrapped: %w", customErr),
 			})
 
-			// Non-ignored error on query: increments error counter.
+			// Previously default pgx.ErrNoRows is now recorded as an error.
 			ctx = collector.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{
 				SQL: "-- name: GetUser\nSELECT 1",
 			})
 			collector.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{
-				Err: errors.New("connection reset"),
+				Err: pgx.ErrNoRows,
 			})
 
-			// Ignored error on batch query: skips error counter.
+			// Ignored error on batch query: counts request & duration, skips error counter.
 			collector.TraceBatchQuery(context.Background(), nil, pgx.TraceBatchQueryData{
 				SQL: "-- name: GetUser\nSELECT 1",
-				Err: sql.ErrNoRows,
+				Err: customErr,
 			})
-			// Nil error on batch query: no-op.
+			// Nil error on batch query: counts request & duration, no error.
 			collector.TraceBatchQuery(context.Background(), nil, pgx.TraceBatchQueryData{
 				SQL: "-- name: GetUser\nSELECT 1",
 			})
@@ -338,9 +421,160 @@ var _ = Describe("QueryCollector", func() {
 			})
 
 			labels := prometheus.Labels{"database": "", "db_operation": "GetUser"}
-			Expect(testutil.ToFloat64(collector.requestTotal.With(labels))).To(Equal(2.0))
+			Expect(testutil.ToFloat64(collector.requestTotal.With(labels))).To(Equal(5.0))
 			Expect(testutil.ToFloat64(collector.errorsTotal.With(labels))).To(Equal(2.0))
 			Expect(testutil.CollectAndCount(collector.duration)).To(Equal(1))
+
+			// Calling WithIgnoreErrors() with no arguments disables error ignoring.
+			strict := NewQueryCollector(WithIgnoreErrors())
+			ctx = strict.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{
+				SQL: "-- name: StrictGet\nSELECT 1",
+			})
+			strict.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{Err: pgx.ErrNoRows})
+			Expect(testutil.ToFloat64(strict.errorsTotal.With(prometheus.Labels{
+				"database": "", "db_operation": "StrictGet",
+			}))).To(Equal(1.0))
+		})
+
+		It("records per-query batch counts and durations without over-counting unexecuted queries", func() {
+			collector := NewQueryCollector()
+			reg := prometheus.NewRegistry()
+			Expect(reg.Register(collector)).To(Succeed())
+
+			batch := &pgx.Batch{}
+			batch.Queue("-- name: Op1\nSELECT 1")
+			batch.Queue("-- name: Op2\nSELECT 2")
+			batch.Queue("-- name: Op3\nSELECT 3")
+
+			ctx := collector.TraceBatchStart(context.Background(), nil, pgx.TraceBatchStartData{Batch: batch})
+
+			// Op1 executed with explicit ReadStartTime.
+			collector.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{
+				SQL:           "-- name: Op1\nSELECT 1",
+				ReadStartTime: time.Now().Add(-10 * time.Millisecond),
+			})
+			// Op2 executed without ReadStartTime (falls back to batch startedAt), fails and aborts batch.
+			collector.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{
+				SQL: "-- name: Op2\nSELECT 2",
+				Err: errors.New("aborted"),
+			})
+			// Op3 is never executed due to early abort.
+			collector.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
+
+			Expect(testutil.ToFloat64(collector.requestTotal.With(prometheus.Labels{
+				"database": "", "db_operation": "Op1",
+			}))).To(Equal(1.0))
+			Expect(testutil.ToFloat64(collector.requestTotal.With(prometheus.Labels{
+				"database": "", "db_operation": "Op2",
+			}))).To(Equal(1.0))
+			// Only 2 request series and 2 duration series (Op3 was never executed).
+			Expect(testutil.CollectAndCount(collector.requestTotal)).To(Equal(2))
+			Expect(testutil.CollectAndCount(collector.duration)).To(Equal(2))
+
+			// Verify each histogram observed exactly 1 sample (TraceBatchEnd did not re-observe).
+			families, err := reg.Gather()
+			Expect(err).NotTo(HaveOccurred())
+			for _, mf := range families {
+				if mf.GetName() == "pgx_conn_request_duration_seconds" {
+					for _, m := range mf.GetMetric() {
+						Expect(m.GetHistogram().GetSampleCount()).To(Equal(uint64(1)))
+					}
+				}
+			}
+		})
+
+		It("records TraceBatchEnd errors unless ignored or filtered", func() {
+			collector := NewQueryCollector(WithSQLState(true))
+
+			batch := &pgx.Batch{}
+			batch.Queue("SELECT 1")
+			ctx := collector.TraceBatchStart(context.Background(), nil, pgx.TraceBatchStartData{Batch: batch})
+
+			// Ignored error in TraceBatchEnd is skipped.
+			collector.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{Err: pgx.ErrNoRows})
+			Expect(testutil.CollectAndCount(collector.errorsTotal)).To(Equal(0))
+
+			// Non-ignored error in TraceBatchEnd is recorded with db_operation="batch".
+			collector.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{Err: &pgconn.PgError{Code: "08006"}})
+			Expect(testutil.ToFloat64(collector.errorsTotal.With(prometheus.Labels{
+				"database":     "",
+				"db_operation": "batch",
+				"sqlstate":     "08006",
+			}))).To(Equal(1.0))
+
+			// Filtered batch events skip TraceBatchEnd errors too.
+			filtered := NewQueryCollector(IgnoreEvent("BatchQuery"))
+			filtered.TraceBatchEnd(context.Background(), nil, pgx.TraceBatchEndData{Err: errors.New("conn closed")})
+			Expect(testutil.CollectAndCount(filtered.errorsTotal)).To(Equal(0))
+		})
+
+		It("isolates nested filtered queries from outer traceQueryData", func() {
+			collector := NewQueryCollector(IgnoreSQLContains("SELECT 1"))
+			reg := prometheus.NewRegistry()
+			Expect(reg.Register(collector)).To(Succeed())
+
+			outerCtx := collector.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{
+				SQL: "-- name: OuterOp\nSELECT * FROM users",
+			})
+			// Nested filtered query derives from outerCtx.
+			innerCtx := collector.TraceQueryStart(outerCtx, nil, pgx.TraceQueryStartData{
+				SQL: "SELECT 1",
+			})
+			// Ending the filtered inner query with an error must NOT record against OuterOp.
+			collector.TraceQueryEnd(innerCtx, nil, pgx.TraceQueryEndData{
+				Err: errors.New("inner error"),
+			})
+
+			Expect(testutil.CollectAndCount(collector.errorsTotal)).To(Equal(0))
+			Expect(testutil.CollectAndCount(collector.duration)).To(Equal(0))
+
+			// Ending the outer query records its duration once without error.
+			collector.TraceQueryEnd(outerCtx, nil, pgx.TraceQueryEndData{})
+			Expect(testutil.ToFloat64(collector.requestTotal.With(prometheus.Labels{
+				"database": "", "db_operation": "OuterOp",
+			}))).To(Equal(1.0))
+			Expect(testutil.CollectAndCount(collector.errorsTotal)).To(Equal(0))
+
+			families, err := reg.Gather()
+			Expect(err).NotTo(HaveOccurred())
+			for _, mf := range families {
+				if mf.GetName() == "pgx_conn_request_duration_seconds" {
+					Expect(mf.GetMetric()).To(HaveLen(1))
+					Expect(mf.GetMetric()[0].GetHistogram().GetSampleCount()).To(Equal(uint64(1)))
+				}
+			}
+		})
+
+		It("supports concurrent QueryCollector tracing and scraping safely", func() {
+			collector := NewQueryCollector(WithSQLState(true))
+			reg := prometheus.NewRegistry()
+			Expect(reg.Register(collector)).To(Succeed())
+
+			var wg sync.WaitGroup
+			for i := range 8 {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					for range 50 {
+						ctx := collector.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{
+							SQL: fmt.Sprintf("-- name: Op%d\nSELECT 1", id),
+						})
+						collector.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{})
+
+						b := &pgx.Batch{}
+						b.Queue("-- name: BatchOp\nSELECT 1")
+						bctx := collector.TraceBatchStart(context.Background(), nil, pgx.TraceBatchStartData{Batch: b})
+						collector.TraceBatchQuery(bctx, nil, pgx.TraceBatchQueryData{
+							SQL:           "-- name: BatchOp\nSELECT 1",
+							ReadStartTime: time.Now(),
+						})
+						collector.TraceBatchEnd(bctx, nil, pgx.TraceBatchEndData{})
+
+						_, _ = reg.Gather()
+					}
+				}(i)
+			}
+			wg.Wait()
 		})
 
 		It("handles missing context state and nil batch safely", func() {
@@ -366,6 +600,7 @@ var _ = Describe("QueryCollector", func() {
 				Expect(q.name(sql)).To(Equal(expected))
 			},
 			Entry("-- name: comment", "-- name: FindUser\nSELECT 1", "FindUser"),
+			Entry("leading whitespace before -- name:", "  \n\t-- name: IndentedQuery\nSELECT 1", "IndentedQuery"),
 			Entry("plain SQL falls back to unknown", "SELECT * FROM users", "unknown"),
 			Entry("empty string falls back to unknown", "", "unknown"),
 			Entry("missing space after --", "--name: Foo\nSELECT 1", "unknown"),

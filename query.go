@@ -20,12 +20,13 @@ const (
 
 type traceQueryData struct {
 	startedAt time.Time
-	sql       string
+	database  string
+	opName    string
 }
 
 type traceBatchData struct {
 	startedAt time.Time
-	queries   []string
+	database  string
 }
 
 var (
@@ -112,29 +113,40 @@ func (q *QueryCollector) Describe(descs chan<- *prometheus.Desc) {
 // TraceQueryStart implements [pgx.QueryTracer].
 func (q *QueryCollector) TraceQueryStart(ctx context.Context, conn *pgx.Conn, args pgx.TraceQueryStartData) context.Context {
 	if !q.shouldRecord(ctx, Event{Message: "Query", SQL: args.SQL}) {
-		return ctx
+		return context.WithValue(ctx, traceQueryKey, (*traceQueryData)(nil))
 	}
 
-	q.requestTotal.WithLabelValues(q.baseLabelValues(conn, args.SQL)...).Inc()
+	var database string
+	if q.config.withDatabase {
+		database = databaseName(conn)
+	}
+
+	var opName string
+	if q.config.withQueryName {
+		opName = q.name(args.SQL)
+	}
+
+	q.requestTotal.WithLabelValues(q.baseLabelValues(database, opName)...).Inc()
 
 	return context.WithValue(ctx, traceQueryKey, &traceQueryData{
 		startedAt: time.Now(),
-		sql:       args.SQL,
+		database:  database,
+		opName:    opName,
 	})
 }
 
 // TraceQueryEnd implements [pgx.QueryTracer].
-func (q *QueryCollector) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, args pgx.TraceQueryEndData) {
+func (q *QueryCollector) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, args pgx.TraceQueryEndData) {
 	data, ok := ctx.Value(traceQueryKey).(*traceQueryData)
-	if !ok {
+	if !ok || data == nil {
 		return
 	}
 
 	if args.Err != nil && !q.isIgnoredError(args.Err) {
-		q.errorsTotal.WithLabelValues(q.errorLabelValues(conn, data.sql, args.Err)...).Inc()
+		q.errorsTotal.WithLabelValues(q.errorLabelValues(data.database, data.opName, args.Err)...).Inc()
 	}
 
-	q.duration.WithLabelValues(q.baseLabelValues(conn, data.sql)...).Observe(time.Since(data.startedAt).Seconds())
+	q.duration.WithLabelValues(q.baseLabelValues(data.database, data.opName)...).Observe(time.Since(data.startedAt).Seconds())
 }
 
 // TraceBatchStart implements [pgx.BatchTracer].
@@ -143,51 +155,75 @@ func (q *QueryCollector) TraceBatchStart(ctx context.Context, conn *pgx.Conn, ar
 		return ctx
 	}
 
-	queries := make([]string, 0, len(args.Batch.QueuedQueries))
-	for _, query := range args.Batch.QueuedQueries {
-		if !q.shouldRecord(ctx, Event{Message: "BatchQuery", SQL: query.SQL}) {
-			continue
-		}
-
-		q.requestTotal.WithLabelValues(q.baseLabelValues(conn, query.SQL)...).Inc()
-		queries = append(queries, query.SQL)
-	}
-
-	if len(queries) == 0 {
-		return ctx
+	var database string
+	if q.config.withDatabase {
+		database = databaseName(conn)
 	}
 
 	return context.WithValue(ctx, traceBatchKey, &traceBatchData{
 		startedAt: time.Now(),
-		queries:   queries,
+		database:  database,
 	})
 }
 
 // TraceBatchQuery implements [pgx.BatchTracer].
 func (q *QueryCollector) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchQueryData) {
-	if data.Err == nil || q.isIgnoredError(data.Err) {
-		return
-	}
-
 	if !q.shouldRecord(ctx, Event{Message: "BatchQuery", SQL: data.SQL}) {
 		return
 	}
 
-	q.errorsTotal.WithLabelValues(q.errorLabelValues(conn, data.SQL, data.Err)...).Inc()
+	batchData, _ := ctx.Value(traceBatchKey).(*traceBatchData)
+
+	var database string
+	if q.config.withDatabase {
+		if batchData != nil {
+			database = batchData.database
+		} else {
+			database = databaseName(conn)
+		}
+	}
+
+	var opName string
+	if q.config.withQueryName {
+		opName = q.name(data.SQL)
+	}
+
+	baseLabels := q.baseLabelValues(database, opName)
+	q.requestTotal.WithLabelValues(baseLabels...).Inc()
+
+	if data.Err != nil && !q.isIgnoredError(data.Err) {
+		q.errorsTotal.WithLabelValues(q.errorLabelValues(database, opName, data.Err)...).Inc()
+	}
+
+	var elapsed float64
+	if !data.ReadStartTime.IsZero() {
+		elapsed = time.Since(data.ReadStartTime).Seconds()
+	} else if batchData != nil {
+		elapsed = time.Since(batchData.startedAt).Seconds()
+	}
+	q.duration.WithLabelValues(baseLabels...).Observe(elapsed)
 }
 
 // TraceBatchEnd implements [pgx.BatchTracer].
-func (q *QueryCollector) TraceBatchEnd(ctx context.Context, conn *pgx.Conn, _ pgx.TraceBatchEndData) {
-	data, ok := ctx.Value(traceBatchKey).(*traceBatchData)
-	if !ok {
+func (q *QueryCollector) TraceBatchEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchEndData) {
+	if data.Err == nil || q.isIgnoredError(data.Err) {
 		return
 	}
 
-	elapsed := time.Since(data.startedAt).Seconds()
-
-	for _, sql := range data.queries {
-		q.duration.WithLabelValues(q.baseLabelValues(conn, sql)...).Observe(elapsed)
+	if !q.shouldRecord(ctx, Event{Message: "BatchQuery"}) {
+		return
 	}
+
+	var database string
+	if q.config.withDatabase {
+		if batchData, ok := ctx.Value(traceBatchKey).(*traceBatchData); ok && batchData != nil {
+			database = batchData.database
+		} else {
+			database = databaseName(conn)
+		}
+	}
+
+	q.errorsTotal.WithLabelValues(q.errorLabelValues(database, "batch", data.Err)...).Inc()
 }
 
 func (q *QueryCollector) shouldRecord(ctx context.Context, event Event) bool {
@@ -208,24 +244,24 @@ func (q *QueryCollector) isIgnoredError(err error) bool {
 	return false
 }
 
-func (q *QueryCollector) baseLabelValues(conn *pgx.Conn, sql string) []string {
+func (q *QueryCollector) baseLabelValues(database, opName string) []string {
 	vals := make([]string, 0, 2)
 	if q.config.withDatabase {
-		vals = append(vals, databaseName(conn))
+		vals = append(vals, database)
 	}
 	if q.config.withQueryName {
-		vals = append(vals, q.name(sql))
+		vals = append(vals, opName)
 	}
 	return vals
 }
 
-func (q *QueryCollector) errorLabelValues(conn *pgx.Conn, sql string, err error) []string {
+func (q *QueryCollector) errorLabelValues(database, opName string, err error) []string {
 	vals := make([]string, 0, 3)
 	if q.config.withDatabase {
-		vals = append(vals, databaseName(conn))
+		vals = append(vals, database)
 	}
 	if q.config.withQueryName {
-		vals = append(vals, q.name(sql))
+		vals = append(vals, opName)
 	}
 	if q.config.withSQLState {
 		vals = append(vals, sqlState(err))
@@ -234,7 +270,7 @@ func (q *QueryCollector) errorLabelValues(conn *pgx.Conn, sql string, err error)
 }
 
 func (q *QueryCollector) name(v string) string {
-	if match := q.config.nameRegexp.FindStringSubmatch(v); len(match) == 2 {
+	if match := q.config.nameRegexp.FindStringSubmatch(v); len(match) >= 2 && match[1] != "" {
 		return match[1]
 	}
 

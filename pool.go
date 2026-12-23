@@ -10,10 +10,15 @@ import (
 
 var _ prometheus.Collector = (*PoolCollector)(nil)
 
+type trackedPool struct {
+	pool     *pgxpool.Pool
+	database string
+}
+
 // PoolCollector is a Prometheus pool collector for pgx metrics.
 type PoolCollector struct {
 	mu                       sync.RWMutex
-	acquireConns             *prometheus.Desc
+	acquiredConns            *prometheus.Desc
 	canceledAcquiresTotal    *prometheus.Desc
 	constructingConns        *prometheus.Desc
 	emptyAcquiresTotal       *prometheus.Desc
@@ -23,7 +28,7 @@ type PoolCollector struct {
 	newConnectionsTotal      *prometheus.Desc
 	maxLifetimeDestroysTotal *prometheus.Desc
 	maxIdleDestroysTotal     *prometheus.Desc
-	pools                    []*pgxpool.Pool
+	pools                    []trackedPool
 }
 
 // NewPoolCollector returns a new [PoolCollector] configured with the given options.
@@ -36,8 +41,8 @@ func NewPoolCollector(opts ...PoolOption) *PoolCollector {
 	}
 
 	return &PoolCollector{
-		acquireConns: prometheus.NewDesc(fqdn("acquire_connections"),
-			"Number of connections currently in the process of being acquired.", labels, cfg.constLabels),
+		acquiredConns: prometheus.NewDesc(fqdn("acquired_connections"),
+			"Number of connections currently acquired from the pool.", labels, cfg.constLabels),
 		canceledAcquiresTotal: prometheus.NewDesc(fqdn("canceled_acquires_total"),
 			"Total number of connection acquires that were canceled.", labels, cfg.constLabels),
 		constructingConns: prometheus.NewDesc(fqdn("constructing_connections"),
@@ -59,25 +64,49 @@ func NewPoolCollector(opts ...PoolOption) *PoolCollector {
 	}
 }
 
-// Add appends the pool to the collector.
+// Add appends the pool to the collector. Nil pools and pools already registered
+// with the collector are ignored.
 func (p *PoolCollector) Add(pool *pgxpool.Pool) {
+	if pool == nil {
+		return
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.pools = append(p.pools, pool)
+
+	for _, entry := range p.pools {
+		if entry.pool == pool {
+			return
+		}
+	}
+
+	var database string
+	if cfg := pool.Config(); cfg != nil && cfg.ConnConfig != nil {
+		database = cfg.ConnConfig.Database
+	}
+
+	p.pools = append(p.pools, trackedPool{
+		pool:     pool,
+		database: database,
+	})
 }
 
 // Remove removes the pool from the collector.
 func (p *PoolCollector) Remove(pool *pgxpool.Pool) {
+	if pool == nil {
+		return
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.pools = slices.DeleteFunc(p.pools, func(elem *pgxpool.Pool) bool {
-		return pool == elem
+	p.pools = slices.DeleteFunc(p.pools, func(elem trackedPool) bool {
+		return pool == elem.pool
 	})
 }
 
 // Describe implements [prometheus.Collector].
 func (p *PoolCollector) Describe(descs chan<- *prometheus.Desc) {
-	descs <- p.acquireConns
+	descs <- p.acquiredConns
 	descs <- p.canceledAcquiresTotal
 	descs <- p.constructingConns
 	descs <- p.emptyAcquiresTotal
@@ -94,13 +123,13 @@ func (p *PoolCollector) Collect(metrics chan<- prometheus.Metric) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	for _, pool := range p.pools {
+	for _, entry := range p.pools {
 		var (
-			stats  = pool.Stat()
-			labels = []string{pool.Config().ConnConfig.Database}
+			stats  = entry.pool.Stat()
+			labels = []string{entry.database}
 		)
 
-		metrics <- prometheus.MustNewConstMetric(p.acquireConns, prometheus.GaugeValue, float64(stats.AcquiredConns()), labels...)
+		metrics <- prometheus.MustNewConstMetric(p.acquiredConns, prometheus.GaugeValue, float64(stats.AcquiredConns()), labels...)
 		metrics <- prometheus.MustNewConstMetric(p.canceledAcquiresTotal, prometheus.CounterValue, float64(stats.CanceledAcquireCount()), labels...)
 		metrics <- prometheus.MustNewConstMetric(p.constructingConns, prometheus.GaugeValue, float64(stats.ConstructingConns()), labels...)
 		metrics <- prometheus.MustNewConstMetric(p.emptyAcquiresTotal, prometheus.CounterValue, float64(stats.EmptyAcquireCount()), labels...)

@@ -127,6 +127,18 @@ var _ = Describe("Filters", func() {
 		Expect(testutil.CollectAndCount(c.duration)).To(Equal(3))
 	})
 
+	It("ignores empty substrings in IgnoreSQLContains", func() {
+		c := NewQueryCollector(IgnoreSQLContains("", "SELECT 1"))
+
+		runQuery(c, context.Background(), "-- name: Kept\nSELECT * FROM users", nil)
+		runQuery(c, context.Background(), "SELECT 1", nil)
+
+		Expect(testutil.ToFloat64(c.requestTotal.With(prometheus.Labels{
+			"database": "", "db_operation": "Kept",
+		}))).To(Equal(1.0))
+		Expect(testutil.CollectAndCount(c.requestTotal)).To(Equal(1))
+	})
+
 	It("safely ignores nil filter functions", func() {
 		c := NewQueryCollector(
 			WithFilter(nil),
