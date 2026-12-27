@@ -106,9 +106,9 @@ Available `QueryOption`s:
 |---|---|---|
 | `WithNamespace(string)` | `"pgx"` | Metric namespace |
 | `WithSubsystem(string)` | `"conn"` | Metric subsystem |
-| `WithBuckets([]float64)` | `{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 10}` | Histogram buckets for `request_duration_seconds` |
+| `WithBuckets([]float64)` | `{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 10}` | Histogram buckets for `request_duration_seconds` (`nil` or empty slices are ignored) |
 | `WithConstLabels(prometheus.Labels)` | `nil` | Constant labels attached to all query metrics |
-| `WithNameRegexp(*regexp.Regexp)` | `^\s*--\s+name:\s+(\w+)` | Custom SQL comment name extractor |
+| `WithNameRegexp(*regexp.Regexp)` | `^\s*--\s+name:\s+(\w+)` | Custom SQL comment name extractor (`nil` is ignored) |
 | `WithQueryName(bool)` | `true` | `db_operation` label extracted from SQL comments (fallback `"unknown"`) |
 | `WithDatabase(bool)` | `true` | `database` label from connection config |
 | `WithSQLState(bool)` | `false` | `sqlstate` label on `request_errors_total` from `*pgconn.PgError` (fallback `"unknown"`) |
@@ -128,6 +128,8 @@ collector := pgxprom.NewQueryCollector(
 
 Built-in filter options: `WithFilter`, `Accept`, `Ignore`, `AcceptEvent`,
 `IgnoreEvent`, `IgnoreSQLContains`.
+
+Event message names: `"Query"`, `"BatchQuery"`.
 
 ### Named queries
 
@@ -170,7 +172,7 @@ By default, all query metrics carry two labels (plus `sqlstate` on
 | Label | Description |
 |-------|-------------|
 | `database` | Database name from the connection config (`WithDatabase`) |
-| `db_operation` | Name extracted from `-- name: <Identifier>` comment, or `unknown` (`WithQueryName`) |
+| `db_operation` | Name extracted from `-- name: <Identifier>` comment, `"unknown"` fallback, or `"batch"` for `TraceBatchEnd` errors (`WithQueryName`) |
 | `sqlstate` | PostgreSQL SQLSTATE code from `*pgconn.PgError`, or `unknown` (`WithSQLState`, errors only) |
 
 | Metric | Type | Description |
